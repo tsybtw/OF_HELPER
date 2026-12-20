@@ -4080,6 +4080,11 @@ function replaceElementWithImage(mediaElement, dataUrl, mediaPath) {
     copyBtn.textContent = 'copy image';
   }
 
+  const libraryBtn = container.querySelector('.promo-lib-button');
+  if (libraryBtn) libraryBtn.dataset.path = newPath;
+  const albumBtn = container.querySelector('.album-button');
+  if (albumBtn) albumBtn.dataset.path = newPath;
+
   fetch('/replace_media', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -4087,7 +4092,8 @@ function replaceElementWithImage(mediaElement, dataUrl, mediaPath) {
       media_data: dataUrl,
       file_path: mediaPath,
       new_file_path: newPath,
-      media_type: 'image'
+      media_type: 'image',
+      tag: mainContainer ? mainContainer.dataset.tag : undefined
     })
   })
     .then(response => response.json())
@@ -4095,6 +4101,9 @@ function replaceElementWithImage(mediaElement, dataUrl, mediaPath) {
       if (data.success && data.media_url) {
         newImage.dataset.mediaUrl = data.media_url;
         newImage.src = `${data.media_url}?v=${Date.now()}`;
+      }
+      if (data.success && data.library_key && data.library_count != null && typeof promoLibUpdateBadges === 'function') {
+        promoLibUpdateBadges([data.library_key], data.library_count);
       }
       showStatus(data.success ? "Success!" : "Error!");
       try { await saveBetweenQueueUsers(); } catch (_) { }
@@ -5959,3 +5968,512 @@ function aqEscape(s) {
 }
 
 // ---- END AUTO QUEUE ----
+
+const promoLib = {
+  modal: null,
+  models: [],
+  current: null,
+  card: null,
+  search: '',
+  uploading: 0,
+  applying: false
+};
+
+function openPromoLibraryForCard(button) {
+  const container = button.closest('.main-container');
+  promoLib.card = {
+    container: container,
+    key: button.dataset.key,
+    tag: button.dataset.tag,
+    path: button.dataset.path,
+    messageIndex: button.dataset.messageIndex
+  };
+  promoLibOpen(button.dataset.tag);
+}
+
+function promoLibEsc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function promoLibFormatDuration(sec) {
+  if (!sec) return '';
+  const s = Math.round(sec);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+
+function promoLibAgo(ts) {
+  if (!ts) return '';
+  const d = Math.max(0, Date.now() / 1000 - ts);
+  if (d < 60) return 'just now';
+  if (d < 3600) return Math.floor(d / 60) + 'm ago';
+  if (d < 86400) return Math.floor(d / 3600) + 'h ago';
+  return Math.floor(d / 86400) + 'd ago';
+}
+
+function promoLibApi(url, body) {
+  const opts = body instanceof FormData
+    ? { method: 'POST', body: body }
+    : body !== undefined
+      ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+      : { method: 'GET' };
+  return fetch(url, opts).then(r => r.json().catch(() => ({ success: false, error: 'Bad response' })));
+}
+
+function promoLibBuild() {
+  if (promoLib.modal) return promoLib.modal;
+  const modal = document.createElement('div');
+  modal.id = 'promo-lib-modal';
+  modal.innerHTML = `
+    <div class="promo-lib-window">
+      <aside class="promo-lib-sidebar">
+        <div class="promo-lib-title">Promo library</div>
+        <input type="text" class="promo-lib-search" placeholder="Search @model" spellcheck="false">
+        <div class="promo-lib-models"></div>
+        <form class="promo-lib-new">
+          <input type="text" placeholder="@new_model" spellcheck="false">
+          <button type="submit" title="Add model">+</button>
+        </form>
+      </aside>
+      <section class="promo-lib-main">
+        <header class="promo-lib-head">
+          <div class="promo-lib-head-info">
+            <div class="promo-lib-name"></div>
+            <div class="promo-lib-tags"></div>
+          </div>
+          <button type="button" class="promo-lib-close" title="Close (Esc)">&times;</button>
+        </header>
+        <div class="promo-lib-actions">
+          <button type="button" class="promo-lib-action upload">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 16V4M12 4L7 9M12 4L17 9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 15V19C4 19.6 4.4 20 5 20H19C19.6 20 20 19.6 20 19V15" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+            Upload
+          </button>
+          <span class="promo-lib-counter"></span>
+          <span class="promo-lib-tip">Drop files or Ctrl+V here</span>
+          <input type="file" class="promo-lib-file" multiple accept="image/*,video/*,.gif,.heic,.heif" hidden>
+        </div>
+        <div class="promo-lib-grid"></div>
+      </section>
+      <div class="promo-lib-drop">Drop to add to <span></span></div>
+    </div>`;
+
+  const q = sel => modal.querySelector(sel);
+
+  modal.addEventListener('mousedown', e => { if (e.target === modal) promoLibClose(); });
+  q('.promo-lib-close').addEventListener('click', promoLibClose);
+
+  q('.promo-lib-search').addEventListener('input', e => {
+    promoLib.search = e.target.value.trim().replace(/^@/, '').toLowerCase();
+    promoLibRenderModels();
+  });
+
+  q('.promo-lib-new').addEventListener('submit', e => {
+    e.preventDefault();
+    const input = q('.promo-lib-new input');
+    const tag = input.value.trim().replace(/^@/, '');
+    if (!tag) return;
+    input.value = '';
+    promoLibSelect(null, tag);
+  });
+
+  q('.promo-lib-action.upload').addEventListener('click', () => q('.promo-lib-file').click());
+  q('.promo-lib-file').addEventListener('change', e => {
+    promoLibUpload(Array.from(e.target.files || []));
+    e.target.value = '';
+  });
+
+  let dragDepth = 0;
+  const win = q('.promo-lib-window');
+  win.addEventListener('dragenter', e => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    dragDepth++;
+    win.classList.add('dragging');
+  });
+  win.addEventListener('dragover', e => {
+    if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault();
+  });
+  win.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) win.classList.remove('dragging');
+  });
+  win.addEventListener('drop', e => {
+    e.preventDefault();
+    dragDepth = 0;
+    win.classList.remove('dragging');
+    promoLibUpload(Array.from((e.dataTransfer && e.dataTransfer.files) || []));
+  });
+
+  document.body.appendChild(modal);
+  promoLib.modal = modal;
+  return modal;
+}
+
+function promoLibOnKey(e) {
+  if (!promoLib.modal || !promoLib.modal.classList.contains('open')) return;
+  if (document.getElementById('ofh-confirm-modal')) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    promoLibClose();
+  }
+}
+
+function promoLibOnPaste(e) {
+  if (!promoLib.modal || !promoLib.modal.classList.contains('open')) return;
+  const target = e.target;
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+  const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
+  if (files.length) {
+    e.preventDefault();
+    promoLibUpload(files);
+  }
+}
+
+function promoLibOpen(tag) {
+  const modal = promoLibBuild();
+  modal.classList.add('open');
+  modal.classList.toggle('card-mode', !!promoLib.card);
+  document.addEventListener('keydown', promoLibOnKey, true);
+  document.addEventListener('paste', promoLibOnPaste);
+  promoLib.current = null;
+  promoLibRenderMain();
+  promoLibLoadModels().then(() => {
+    if (tag) return promoLibSelect(null, tag);
+    if (promoLib.models.length) return promoLibSelect(promoLib.models[0].id);
+    promoLibRenderMain();
+  });
+  if (!promoLib.card) setTimeout(() => modal.querySelector('.promo-lib-search').focus(), 50);
+}
+
+function promoLibClose() {
+  if (!promoLib.modal) return;
+  promoLib.modal.classList.remove('open');
+  document.removeEventListener('keydown', promoLibOnKey, true);
+  document.removeEventListener('paste', promoLibOnPaste);
+}
+
+function promoLibLoadModels() {
+  return promoLibApi('/promo-library/models').then(data => {
+    promoLib.models = data.success ? data.models : [];
+    promoLibRenderModels();
+  }).catch(() => { promoLib.models = []; promoLibRenderModels(); });
+}
+
+function promoLibSelect(id, tag) {
+  const url = id ? `/promo-library/model?id=${encodeURIComponent(id)}`
+    : `/promo-library/model?tag=${encodeURIComponent(tag)}`;
+  return promoLibApi(url).then(data => {
+    if (!data.success) { showStatus(data.error || 'Error!'); return; }
+    promoLibSetCurrent(data.model);
+  });
+}
+
+function promoLibSetCurrent(model) {
+  promoLib.current = model;
+  promoLibRenderModels();
+  promoLibRenderMain();
+}
+
+function promoLibUpdateBadges(keys, count, hasAuto) {
+  (keys || []).forEach(key => {
+    document.querySelectorAll(`.promo-lib-button[data-key="${CSS.escape(key)}"]`).forEach(btn => {
+      const el = btn.querySelector('.promo-lib-count');
+      if (el) {
+        el.textContent = count;
+        el.classList.toggle('empty', !count);
+      }
+      if (hasAuto !== undefined) btn.classList.toggle('has-auto', !!hasAuto);
+    });
+  });
+}
+
+function promoLibAfterChange(data) {
+  if (!data.success) { showStatus(data.error || 'Error!'); return false; }
+  if (data.model) {
+    promoLibUpdateBadges(data.model.keys, data.model.count, !!data.model.auto);
+    if (data.unlinked) promoLibUpdateBadges([data.unlinked], 0, false);
+    if (data.removed_model) promoLibUpdateBadges(data.keys, 0, false);
+    promoLibSetCurrent(data.model);
+  }
+  promoLibLoadModels();
+  return true;
+}
+
+function promoLibRenderModels() {
+  const modal = promoLib.modal;
+  if (!modal) return;
+  const list = modal.querySelector('.promo-lib-models');
+  const cur = promoLib.current;
+  const s = promoLib.search;
+  let models = promoLib.models.slice();
+  if (cur && !cur.id) {
+    models.unshift({ id: null, name: cur.name, tags: cur.tags, keys: cur.keys, count: 0, cover: null, stub: true });
+  }
+  if (s) models = models.filter(m => m.keys.some(k => k.includes(s.replace(/\./g, '-'))) || m.name.toLowerCase().includes(s));
+
+  if (!models.length) {
+    list.innerHTML = `<div class="promo-lib-models-empty">${promoLib.models.length ? 'Nothing found' : 'No models yet'}</div>`;
+    return;
+  }
+  list.innerHTML = models.map(m => {
+    const active = cur && ((m.id && m.id === cur.id) || (!m.id && !cur.id));
+    const cover = m.cover
+      ? `<img src="${promoLibEsc(m.cover)}" alt="">`
+      : `<span class="promo-lib-cover-empty">${promoLibEsc((m.name || '@').charAt(1).toUpperCase())}</span>`;
+    const aliases = m.tags.length > 1 ? `<span class="promo-lib-model-aliases">+${m.tags.length - 1} tag${m.tags.length > 2 ? 's' : ''}</span>` : '';
+    return `<div class="promo-lib-model${active ? ' active' : ''}" data-id="${promoLibEsc(m.id || '')}" data-tag="${promoLibEsc(m.tags[0])}">
+        <div class="promo-lib-cover">${cover}</div>
+        <div class="promo-lib-model-text">
+          <span class="promo-lib-model-name">${promoLibEsc(m.name)}</span>
+          ${aliases}
+        </div>
+        ${m.auto ? '<span class="promo-lib-model-auto" title="Auto-replace is on">&#9733;</span>' : ''}
+        <span class="promo-lib-model-count">${m.stub ? 'new' : m.count}</span>
+      </div>`;
+  }).join('');
+  list.querySelectorAll('.promo-lib-model').forEach(el => {
+    el.addEventListener('click', () => {
+      if (el.dataset.id) promoLibSelect(el.dataset.id);
+      else promoLibSelect(null, el.dataset.tag);
+    });
+  });
+  const active = list.querySelector('.promo-lib-model.active');
+  if (active && active.scrollIntoViewIfNeeded) active.scrollIntoViewIfNeeded(false);
+}
+
+function promoLibRenderMain() {
+  const modal = promoLib.modal;
+  if (!modal) return;
+  const cur = promoLib.current;
+  const q = sel => modal.querySelector(sel);
+  const grid = q('.promo-lib-grid');
+  const main = q('.promo-lib-main');
+  main.classList.toggle('no-model', !cur);
+
+  if (!cur) {
+    q('.promo-lib-name').textContent = 'Promo library';
+    q('.promo-lib-tags').innerHTML = '';
+    q('.promo-lib-counter').textContent = '';
+    q('.promo-lib-drop span').textContent = '';
+    grid.innerHTML = `<div class="promo-lib-empty">
+        <div class="promo-lib-empty-title">Pick a model on the left</div>
+        <div>or add a new one by its @tag</div>
+      </div>`;
+    return;
+  }
+
+  q('.promo-lib-name').textContent = cur.name;
+  q('.promo-lib-drop span').textContent = cur.name;
+  q('.promo-lib-counter').textContent = cur.items.length
+    ? `${cur.items.length} promo${cur.items.length === 1 ? '' : 's'}` : '';
+
+  const tags = q('.promo-lib-tags');
+  const canEdit = !!cur.id;
+  tags.innerHTML = cur.tags.map(t =>
+    `<span class="promo-lib-chip">@${promoLibEsc(t)}${canEdit && cur.tags.length > 1
+      ? `<button type="button" data-tag="${promoLibEsc(t)}" title="Unlink tag">&times;</button>` : ''}</span>`
+  ).join('') + (canEdit
+    ? `<form class="promo-lib-chip-add" title="Same model under another tag? Link it — content is merged">
+         <input type="text" placeholder="+ link tag" spellcheck="false">
+       </form>` : '');
+  tags.querySelectorAll('.promo-lib-chip button').forEach(b => {
+    b.addEventListener('click', () => promoLibUnlinkTag(b.dataset.tag));
+  });
+  const addForm = tags.querySelector('.promo-lib-chip-add');
+  if (addForm) {
+    addForm.addEventListener('submit', e => {
+      e.preventDefault();
+      const v = addForm.querySelector('input').value.trim().replace(/^@/, '');
+      if (v) promoLibLinkTag(v);
+    });
+  }
+
+  const pending = Array.from({ length: promoLib.uploading }, () =>
+    '<div class="promo-lib-tile pending"><div class="promo-lib-spinner"></div></div>').join('');
+
+  if (!cur.items.length && !promoLib.uploading) {
+    grid.innerHTML = `<div class="promo-lib-empty dropzone">
+        <svg width="42" height="42" viewBox="0 0 24 24" fill="none"><path d="M12 16V4M12 4L7 9M12 4L17 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 15V19C4 19.6 4.4 20 5 20H19C19.6 20 20 19.6 20 19V15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <div class="promo-lib-empty-title">No promos for ${promoLibEsc(cur.name)} yet</div>
+        <div>Upload photos / videos, drop them here or press Ctrl+V.<br>Every replace via the circle button is saved here automatically.</div>
+      </div>`;
+    grid.querySelector('.dropzone').addEventListener('click', () => q('.promo-lib-file').click());
+    return;
+  }
+
+  grid.innerHTML = pending + cur.items.map(item => {
+    let media;
+    if (item.thumb) media = `<img src="${promoLibEsc(item.thumb)}" loading="lazy" alt="">`;
+    else if (item.type === 'video') media = `<video src="${promoLibEsc(item.url)}#t=0.5" preload="metadata" muted></video>`;
+    else media = `<img src="${promoLibEsc(item.url)}" loading="lazy" alt="">`;
+    const typeBadge = item.type === 'video'
+      ? `<span class="promo-lib-badge type">&#9654; ${promoLibFormatDuration(item.duration)}</span>`
+      : item.type === 'gif' ? '<span class="promo-lib-badge type">GIF</span>' : '';
+    const uses = item.uses
+      ? `<span class="promo-lib-badge uses" title="Used ${item.uses}× · last ${promoLibAgo(item.last_used)}">&#10003; ${item.uses}</span>` : '';
+    const source = { replace: 'from replace', card: 'from card', upload: 'uploaded' }[item.source] || '';
+    const isAuto = cur.auto === item.id;
+    return `<div class="promo-lib-tile${isAuto ? ' auto' : ''}" data-id="${promoLibEsc(item.id)}" title="${promoLibEsc(source)} · ${promoLibAgo(item.added)}">
+        ${media}
+        ${typeBadge}${uses}
+        ${isAuto ? '<span class="promo-lib-badge auto">&#9733; AUTO</span>' : ''}
+        <div class="promo-lib-tile-use">Use</div>
+        <div class="promo-lib-tile-tools">
+          <button type="button" class="star${isAuto ? ' on' : ''}" title="${isAuto ? 'Turn off auto-replace' : 'Auto-replace: new cards of this model get this promo'}">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="${isAuto ? 'currentColor' : 'none'}"><path d="M12 3L14.7 8.6L20.8 9.4L16.4 13.6L17.5 19.7L12 16.8L6.5 19.7L7.6 13.6L3.2 9.4L9.3 8.6L12 3Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+          </button>
+          <button type="button" class="del" title="Delete from library">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </div>`;
+  }).join('');
+
+  grid.querySelectorAll('.promo-lib-tile[data-id]').forEach(tile => {
+    const id = tile.dataset.id;
+    tile.addEventListener('click', e => {
+      if (e.target.closest('.promo-lib-tile-tools')) return;
+      promoLibApply(id, tile);
+    });
+    tile.querySelector('.star').addEventListener('click', () => promoLibSetAuto(cur.auto === id ? null : id));
+    tile.querySelector('.del').addEventListener('click', () => promoLibDelete(id));
+  });
+}
+
+function promoLibUpload(files) {
+  const cur = promoLib.current;
+  if (!files.length) return;
+  if (!cur) { showStatus('Pick a model first'); return; }
+  const form = new FormData();
+  form.append('tag', cur.tags[0]);
+  if (cur.id) form.append('model_id', cur.id);
+  files.forEach(f => form.append('files', f, f.name || 'clipboard.png'));
+  promoLib.uploading += files.length;
+  promoLibRenderMain();
+  promoLibApi('/promo-library/upload', form)
+    .then(data => {
+      promoLib.uploading = Math.max(0, promoLib.uploading - files.length);
+      if (promoLibAfterChange(data)) {
+        let msg = `Added: ${data.added}`;
+        if (data.skipped) msg += `, already there: ${data.skipped}`;
+        if (data.errors && data.errors.length) msg += `, errors: ${data.errors.length}`;
+        showStatus(msg);
+        if (data.errors && data.errors.length) console.warn('Promo library upload errors:', data.errors);
+      } else {
+        promoLibRenderMain();
+      }
+    })
+    .catch(() => {
+      promoLib.uploading = Math.max(0, promoLib.uploading - files.length);
+      promoLibRenderMain();
+      showStatus('Server error...');
+    });
+}
+
+function promoLibSetAuto(itemId) {
+  const cur = promoLib.current;
+  if (!cur || !cur.id) return;
+  promoLibApi('/promo-library/set-auto', { model_id: cur.id, item_id: itemId })
+    .then(data => {
+      if (promoLibAfterChange(data)) {
+        showStatus(itemId ? `Auto-replace on for ${cur.name}` : `Auto-replace off for ${cur.name}`);
+      }
+    })
+    .catch(() => showStatus('Server error...'));
+}
+
+function promoLibDelete(itemId) {
+  const cur = promoLib.current;
+  if (!cur || !cur.id) return;
+  showConfirmDialog('Delete promo', 'Remove this file from the library? The card itself will not change.', () => {
+    promoLibApi('/promo-library/delete-item', { model_id: cur.id, item_id: itemId })
+      .then(data => { if (promoLibAfterChange(data)) showStatus('Deleted'); })
+      .catch(() => showStatus('Server error...'));
+  });
+}
+
+function promoLibLinkTag(tag) {
+  const cur = promoLib.current;
+  if (!cur || !cur.id) return;
+  const key = tag.toLowerCase().replace(/\./g, '-').replace(/-+$/, '');
+  const other = promoLib.models.find(m => m.id !== cur.id && m.keys.includes(key));
+  const run = () => promoLibApi('/promo-library/link-tag', { model_id: cur.id, tag: tag })
+    .then(data => { if (promoLibAfterChange(data)) showStatus(other ? 'Models merged' : 'Tag linked'); })
+    .catch(() => showStatus('Server error...'));
+  if (other) {
+    showConfirmDialog('Merge models',
+      `${other.name} already has ${other.count} promo(s). Merge it into ${cur.name}?`, run);
+  } else {
+    run();
+  }
+}
+
+function promoLibUnlinkTag(tag) {
+  const cur = promoLib.current;
+  if (!cur || !cur.id) return;
+  promoLibApi('/promo-library/unlink-tag', { model_id: cur.id, tag: tag })
+    .then(data => { if (promoLibAfterChange(data)) showStatus('Tag unlinked'); })
+    .catch(() => showStatus('Server error...'));
+}
+
+function promoLibApply(itemId, tile) {
+  const card = promoLib.card;
+  const cur = promoLib.current;
+  if (!card || !cur || !cur.id || promoLib.applying) return;
+  const container = card.container;
+  if (!container || !container.isConnected) {
+    showStatus('Card is gone');
+    promoLibClose();
+    return;
+  }
+  promoLib.applying = true;
+  if (tile) tile.classList.add('applying');
+  promoLib.modal.classList.add('busy');
+  showStatus('Replacing promo...');
+
+  promoLibApi('/promo-library/apply', {
+    model_id: cur.id,
+    item_id: itemId,
+    media_path: card.path,
+    message_index: card.messageIndex,
+    tag: card.tag
+  }).then(async data => {
+    if (!data.success || !data.html) {
+      showStatus(data.error || 'Error!');
+      return;
+    }
+    const oldNumber = container.querySelector('.image-number');
+    const copyBtn = container.nextElementSibling;
+    const albumBtn = container.querySelector('.album-button');
+    const template = document.createElement('template');
+    template.innerHTML = data.html;
+    const newContainer = template.content.querySelector('.main-container');
+    if (newContainer) {
+      const newNumber = newContainer.querySelector('.image-number');
+      if (oldNumber && newNumber) newNumber.textContent = oldNumber.textContent;
+      const controls = newContainer.querySelector('.media-controls');
+      if (albumBtn && controls) {
+        albumBtn.dataset.path = data.new_path;
+        controls.insertBefore(albumBtn, controls.firstChild);
+      }
+    }
+    container.parentNode.insertBefore(template.content, container);
+    if (copyBtn && copyBtn.classList.contains('copy-button')) copyBtn.remove();
+    container.remove();
+
+    promoLib.card = null;
+    promoLibClose();
+    showStatus('Promo replaced!');
+    promoLibLoadModels();
+    try { await saveBetweenQueueUsers(); } catch (_) { }
+  }).catch(err => {
+    console.error('Promo library apply error:', err);
+    showStatus('Server error...');
+  }).finally(() => {
+    promoLib.applying = false;
+    if (promoLib.modal) promoLib.modal.classList.remove('busy');
+    if (tile) tile.classList.remove('applying');
+  });
+}
+
